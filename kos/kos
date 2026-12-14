@@ -1,0 +1,696 @@
+#!/usr/bin/env python3
+"""Kavara OS v0.1 launcher. Every command runs kos.py inside a container whose mounts fix its role.
+
+  kos init
+  kos post OBJECTIVE.json [--check-dir DIR]     allocator: post an objective (prints its id)
+  kos fund-request ID --by NAME                 allocator: print the statement NAME must sign to fund ID
+  kos fund ID --by NAME --signature FILE        allocator: fund it; NAME's SSH signature of that statement is
+                                                required and checked against the allowed-signers file
+                                                ($KOS_ALLOWED_SIGNERS). Freezes the check, pins its skills,
+                                                approves the doors the posting lists
+  kos approve-door DOOR --by NAME               allocator: a human approves a surprise door
+  kos act-request pause|resume|close|approve-door TARGET --by NAME [--superseded-by ID2]
+                                                allocator: print the statement NAME must sign for that act
+  kos pause ID --by NAME --statement F --signature F.sig     allocator: set a funded objective aside
+  kos resume ID --by NAME --statement F --signature F.sig    allocator: take it up again
+  kos close ID --superseded-by ID2 --by NAME --statement F --signature F.sig
+                                                allocator: close a posting that was never funded
+                                                (approve-door takes the same two files; each act needs NAME's
+                                                SSH signature of its statement, namespace kos-act)
+  kos intake-post ISSUE OBJECTIVE.json          allocator: post for a Jira issue and record, in the ledger,
+                                                that this objective came from that issue (kos/intake.py)
+  kos intake-fund ID                            allocator: fund ID only if that record exists, by "jira:ISSUE"
+  kos recover ID --holder AGENT [--reason TEXT] allocator: take back a claim whose session is gone (refused unless
+                                                AGENT still holds it; reversible, needs no signature)
+  kos skills lock | verify                      allocator: pin skills/ in skills.lock.json | anyone: compare
+  kos doors [--json]                            every door, its state and what is parked behind it
+  kos as AGENT ready|show|claim|release|note ...
+  kos as AGENT sh ID -- COMMAND...              run a command in AGENT's worktree for ID
+  kos as AGENT spend ID --usage-file FILE       record one session's usage (the agent CLI's JSON output)
+  kos as AGENT submit ID [--skill NAME] [--usage-file FILE]
+  kos as AGENT door ID --kind KIND --change TEXT [--reason TEXT]
+  kos as AGENT inspect ID -- COMMAND...         read-only checkout of exactly the latest submitted commit
+  kos as AGENT ask ID -- COMMAND...             a headless session with no working tree, board or ledger:
+                                                its pinned skills, its credential, its prompt, and nothing else
+  (sh, inspect and ask take --timeout=SECONDS before the --: the container is stopped after that long)
+  kos as AGENT review ID --sha SHA --verdict approve|request-changes [--notes TEXT]
+  kos judge [ID]                                judge: plan, run each check in a sandbox, decide
+  kos board                                     rebuild board.html
+
+State lives in $KOS_HOME (default: .kos beside this directory). Needs python3, git and rootless podman.
+
+A command is made of steps, each belonging to one role (allocator, judge or worker). With
+KOS_JUDGE_USER, KOS_ALLOCATOR_USER and KOS_WORKER_USERS (comma list) set, a step that belongs to
+another OS user is run as `sudo -n -H -u USER -- $KOS_WRAPPERS/run-ROLE STEP...`: a root-owned
+wrapper that starts this same program as that user with `--step`, from an empty environment. The
+step decides its own mounts and builds its own podman command; the caller only names the step. Under
+a wrapper every KOS_* setting comes from the wrapper's own file, none from the caller. See
+kos/install/identities.sh.
+KOS_SESSION=1 marks a headless agent session: `sh` and `inspect` then pass standard input and the
+identity's own credential to the container. `ask` is always one. The credential is
+$KOS_CRED_DIR/<identity>.env (KEY=VALUE lines, given with podman --env-file), or
+$KOS_CRED_DIR/<identity>.json (a service-account key, mounted read-only and named by
+GOOGLE_APPLICATION_CREDENTIALS), or both. An identity with neither gets no session.
+Every container that has a network starts through kos/netguard.py, which cuts it off from the cloud
+metadata server (169.254.0.0/16) before the command runs. The container's resolver is then the host's
+own; where that is itself a link-local address, name public resolvers in KOS_SESSION_DNS (comma list).
+"""
+import fcntl
+import json
+import math
+import os
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+if os.environ.get("KOS_ENV"):  # set only by a root-owned wrapper: its file decides, not the caller's environment
+    for name in [n for n in os.environ if n.startswith("KOS_") and n != "KOS_ENV"]:
+        del os.environ[name]  # the image, the skills directory and every other setting: from the file or the default
+    for line in Path(os.environ["KOS_ENV"]).read_text().splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            os.environ[line.split("=", 1)[0].strip()] = line.split("=", 1)[1].strip()
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import kos as core  # noqa: E402  kos.py: the same digests and posting rules the containers use
+
+REPO = HERE.parent
+HOME = Path(os.environ.get("KOS_HOME", REPO / ".kos")).resolve()
+SKILLS = Path(os.environ.get("KOS_SKILLS", REPO / "skills")).resolve()  # the only place skills are read from
+core.SKILLS = SKILLS
+CRED_DIR = Path(os.environ.get("KOS_CRED_DIR", HOME / "cred"))
+# Who may fund: an OpenSSH allowed-signers file, kept where no KOS account can write it. Without it
+# nobody can fund and no funded objective is worked or judged.
+ALLOWED_SIGNERS = Path(os.environ.get("KOS_ALLOWED_SIGNERS", "/etc/kos/allowed_signers"))
+WRAPPERS = Path(os.environ.get("KOS_WRAPPERS", "/usr/local/libexec/kos"))
+ROLE_USERS = dict(allocator=os.environ.get("KOS_ALLOCATOR_USER"), judge=os.environ.get("KOS_JUDGE_USER"))
+WORKER_USERS = [u for u in os.environ.get("KOS_WORKER_USERS", "").split(",") if u]
+ME = pwd.getpwuid(os.getuid()).pw_name
+IMAGE = os.environ.get("KOS_IMAGE", "localhost/kos-base:0")
+IDENTITIES = bool(WORKER_USERS or any(ROLE_USERS.values()))  # each role is its own OS user
+# ignore_chown_errors: lets rootless podman run for an account with no subordinate ID range.
+PODMAN = ["podman", "--storage-opt", "ignore_chown_errors=true"]
+NETGUARD = HERE / "netguard.py"
+SESSION_DNS = [a for a in os.environ.get("KOS_SESSION_DNS", "").split(",") if a]
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+ISSUE = re.compile(r"[A-Z][A-Z0-9_]*-[0-9]+")  # a Jira issue key
+SHA = re.compile(r"[0-9a-f]{40,64}")
+BOARD, JUDGE, JUDGE_RO = (HOME / "board", "/board", "rw"), (HOME / "judge", "/judge", "rw"), (HOME / "judge", "/judge", "ro")
+# What each role's wrapper will do. Anything else is refused before a container exists.
+STEPS = dict(allocator=("init", "post", "fund", "fund-request", "act-request", "approve-door", "pause", "resume", "close", "skills", "intake-post",
+                        "intake-fund", "recover"),
+             judge=("judge", "board", "doors", "skills", "spend", "export", "unexport"),
+             worker=("clone", "ready", "show", "claim", "release", "note", "submit", "review", "door", "sh", "inspect", "ask"))
+
+
+def os_user(role, agent):
+    """The OS user a role's steps run as, or None for the launcher's own account. An agent is its OS user."""
+    if role == "worker":
+        if WORKER_USERS and agent not in WORKER_USERS:
+            sys.exit("kos: %s is not one of KOS_WORKER_USERS; with identities installed an agent is its OS user" % agent)
+        return agent if WORKER_USERS else None
+    return ROLE_USERS[role]
+
+
+def step(role, agent, *argv, capture=False):
+    """Run one step as its role's OS user: here, or through that user's root-owned wrapper."""
+    user = os_user(role, agent)
+    if user and user != ME:
+        command, cwd = ["sudo", "-n", "-H", "-u", user, "--", str(WRAPPERS / ("run-" + role)), *argv], "/"
+    else:
+        command, cwd = [sys.executable, str(HERE / "kos"), "--step", role, "--as", agent, *argv], None
+    return subprocess.run(command, stdout=subprocess.PIPE if capture else None, text=True, cwd=cwd)
+
+
+def container(role, agent, inner, mounts, network=False, env=(), workdir="/tmp", capture=False,
+              stdout=None, stderr=None, options=(), code=True):
+    command = PODMAN + ["run", "--rm", "--security-opt", "label=disable", "--tmpfs", "/tmp:rw,exec",
+                        "-e", "KOS_ROLE=" + role, "-e", "KOS_AGENT=" + agent, "-e", "HOME=/root",
+                        # Only the code is mounted, never the checkout root: KOS_HOME defaults to a
+                        # directory inside it, and no container may read the ledger through /repo.
+                        *(["-v", "%s:/repo/kos:ro" % (REPO / "kos"), "-v", "%s:/repo/bets:ro" % (REPO / "bets")]
+                          if code else []), "-w", workdir, *options]
+    if code and ALLOWED_SIGNERS.is_file() and not ALLOWED_SIGNERS.is_symlink():
+        command += ["-v", "%s:/signers:ro" % ALLOWED_SIGNERS]  # public keys only: every step may check a funding
+    if IDENTITIES:  # group access to the ledger and the board survives into the container
+        command += ["--group-add", "keep-groups"]
+        if any(source == BOARD[0] and mode == "rw" for source, _, mode in mounts):
+            # Several OS users write one board. podman gives a container its own umask (0022 by
+            # default), whatever the caller's is, and Beads creates its files with it.
+            command += ["--umask", "0002"]
+    if not network:
+        command += ["--network", "none"]
+    else:
+        # A container with a network never starts its command directly. netguard.py runs first, with
+        # CAP_NET_ADMIN: it blackholes the metadata server's addresses in the container's own network
+        # namespace, gives the capability up for good, checks that no answer comes, and only then
+        # runs the command. See that file for why a host firewall rule cannot do this here.
+        command += ["--cap-add", "NET_ADMIN", "-v", "%s:/kos-netguard.py:ro" % NETGUARD]
+        for address in SESSION_DNS:
+            command += ["--dns", address]
+        inner = ["python3", "-I", "/kos-netguard.py", "--"] + list(inner)
+    for item in env:
+        command += ["-e", item]
+    for source, target, mode in mounts:
+        command += ["-v", "%s:%s:%s" % (source, target, mode)]
+    command += [IMAGE] + inner
+    return subprocess.run(command, stdout=subprocess.PIPE if capture else stdout,
+                          stderr=subprocess.DEVNULL if capture else stderr, text=True)
+
+
+def inner(*args):
+    return ["python3", "/repo/kos/kos.py", *args]
+
+
+def safe(name):
+    """An agent name or objective id that is used to build a host path."""
+    if not NAME.fullmatch(name):
+        sys.exit("kos: %r is not a plain name" % name)
+    return name
+
+
+def credential(agent):
+    """podman options that hand a headless session its identity's own credential, and no other.
+
+    <identity>.env is passed as environment; <identity>.json, a service-account key, is mounted
+    read-only and named by GOOGLE_APPLICATION_CREDENTIALS. <identity>.identity/token, a short-lived identity
+    token the root-run federation broker keeps fresh, has its directory mounted read-only and named by
+    ANTHROPIC_IDENTITY_TOKEN_FILE; the .env then holds only the non-secret federation ids, and a stored key in it
+    is refused. Plain files only, never links. With none of these there is no session: a model call must
+    never fall back on whatever the host can reach.
+    """
+    env_file, key_file = CRED_DIR / (safe(agent) + ".env"), CRED_DIR / (safe(agent) + ".json")
+    identity_dir = CRED_DIR / (safe(agent) + ".identity")
+    options = ["-i"]
+    federated = identity_dir.is_dir() and not identity_dir.is_symlink()
+    if env_file.is_file() and not env_file.is_symlink():
+        if federated:
+            held = [line.split("=", 1)[0].strip() for line in env_file.read_text().splitlines()
+                    if line.split("=", 1)[0].strip() in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")]
+            if held:  # these outrank the federation variables: a stored key here would silently win
+                sys.exit("kos: %s is set up for federated credentials but %s holds %s, which would override them; "
+                         "no session is started" % (agent, env_file, " and ".join(held)))
+        options += ["--env-file", str(env_file)]
+    if key_file.is_file() and not key_file.is_symlink():
+        options += ["-v", "%s:/run/kos-credential.json:ro" % key_file,
+                    "-e", "GOOGLE_APPLICATION_CREDENTIALS=/run/kos-credential.json"]
+    if federated:
+        # The root-run broker replaces <identity>.identity/token in place of a short-lived identity token. A file
+        # mounted by itself would stay the old file after a replace, so the directory is mounted, and read-only.
+        token = identity_dir / "token"
+        if not token.is_file() or token.is_symlink():
+            sys.exit("kos: %s has %s but no token in it; no session is started" % (agent, identity_dir))
+        options += ["-v", "%s:/run/kos-identity:ro" % identity_dir,
+                    "-e", "ANTHROPIC_IDENTITY_TOKEN_FILE=/run/kos-identity/token"]
+    if len(options) == 1:
+        sys.exit("kos: %s has no credential of its own (%s or %s); no session is started" % (agent, env_file, key_file))
+    return options
+
+
+def funded(objective_id):
+    path = HOME / "judge" / "funded" / (safe(objective_id) + ".json")
+    if not path.exists():
+        sys.exit("kos: %s is not funded" % objective_id)
+    record = json.loads(path.read_text())
+    problem = core.funding_problem(record, ALLOWED_SIGNERS)  # no session, no step, on funding nobody signed
+    if problem:
+        sys.exit("kos: the funding of %s does not count: %s" % (objective_id, problem))
+    return record
+
+
+def within(path, root):
+    """path once every link is resolved, if that is root or below it; else None."""
+    resolved, root = Path(path).resolve(), Path(root).resolve()
+    return resolved if resolved == root or root in resolved.parents else None
+
+
+def repos_path(source, what):
+    """A posting's path under $KOS_HOME/repos, refused if a link or a `..` takes it anywhere else."""
+    resolved = within(HOME / source, HOME / "repos") if core.under_repos(source) else None
+    if resolved is None or resolved == (HOME / "repos").resolve():
+        sys.exit("kos: %s %r does not resolve inside %s; not started" % (what, source, HOME / "repos"))
+    return resolved
+
+
+def safe_where(objective_id):
+    """The funded posting's `where`, refused if it could reach outside its own repositories."""
+    where = funded(objective_id)["objective"]["where"]
+    problems = core.where_problems(where)
+    if problems:
+        sys.exit("kos: %s is not started: %s" % (objective_id, "; ".join(problems)))
+    return where
+
+
+def skill_mounts(pins=None):
+    """standing-rules plus an objective's skills, read-only under /skills.
+
+    A session gets exactly the files whose hashes its funded record pinned: if the tree no longer
+    matches, the session is not started. Outside an objective the lock is the pin.
+    """
+    lock_file = SKILLS / "skills.lock.json"
+    lock = json.loads(lock_file.read_text()) if lock_file.exists() else {}
+    if pins is None or not pins.get("standing-rules"):
+        pins = dict(pins or {}, **{"standing-rules": lock.get("standing-rules")})
+    mounts = []
+    for name in sorted(pins):
+        problem = core.skill_problem(name, {k: v for k, v in pins.items() if v})
+        if problem:
+            sys.exit("kos: %s; not started" % problem.replace("does not match skills.lock.json", "no longer matches the hash pinned for it"))
+        mounts.append((SKILLS / name, "/skills/" + name, "ro"))
+    return mounts
+
+
+def funded_pins(record):
+    return dict(record.get("skills") or {}, **{"standing-rules": record.get("standing_rules_sha256")})
+
+
+def read_usage(objective_id, agent, usage_file):
+    """The cost, token counts and session id from an agent CLI's JSON output, as one small JSON string.
+
+    A /work/... path is the worker's own tree as its container sees it: it must be a plain file
+    inside that tree. Nothing else from the file goes anywhere.
+    """
+    path = Path(usage_file)
+    if not path.exists() and usage_file.startswith("/work/"):
+        tree = HOME / "worktrees" / worktree_name(objective_id, agent)
+        path = tree / usage_file[6:]
+        if within(path, tree) is None or path.is_symlink() or within(path, tree) != tree.resolve() / usage_file[6:]:
+            sys.exit("kos: %s is not a plain file inside the worktree" % usage_file)
+    try:
+        if not path.is_file() or path.stat().st_size > 1_000_000:
+            raise ValueError
+        data = json.loads(path.read_text())
+        event = {key: data.get(key) for key in ("total_cost_usd", "usage", "session_id")}
+    except (OSError, ValueError, AttributeError):
+        sys.exit("kos: %s is not a readable JSON usage file of at most 1 MB" % usage_file)
+    cost, session = event["total_cost_usd"], event["session_id"]
+    if cost is not None and (isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost < 0):
+        sys.exit("kos: total_cost_usd in %s is not a finite number, 0 or more" % usage_file)
+    if session is not None and not (isinstance(session, str) and core.SESSION.fullmatch(session)):
+        sys.exit("kos: session_id in %s is not a short plain id" % usage_file)
+    return json.dumps(event)
+
+
+def worktree_name(objective_id, agent):
+    return "%s--%s" % (safe(objective_id), safe(agent))
+
+
+def check_dir(path):
+    """A directory offered as an objective's frozen check. Its files are copied where every worker can read them."""
+    root = Path(path).resolve()
+    home = HOME.resolve()
+    if not root.is_dir() or root == home or home in root.parents or root in home.parents:
+        sys.exit("kos: --check-dir must be a directory that neither is, holds, nor is inside KOS_HOME (%s)" % home)
+    for folder, folders, files in os.walk(str(root)):
+        for name in folders + files:
+            item = Path(folder) / name
+            if item.is_symlink() and within(item, root) is None:
+                sys.exit("kos: --check-dir holds a link that leaves it: %s" % item)
+    return root
+
+
+# ---- steps: each runs as its role's OS user and builds its own containers ----------------------
+
+def intake_record(objective_id):
+    """Where the allocator keeps "this objective was posted for that Jira issue". In the ledger: intake cannot write it."""
+    return HOME / "judge" / "intake-posted" / (safe(objective_id) + ".json")
+
+
+def intake_post(argv):
+    """intake-post ISSUE FILE: post with no check directory, then record which issue the objective is for."""
+    if len(argv) != 3 or not ISSUE.fullmatch(argv[1]):
+        sys.exit("kos: intake-post takes a Jira issue key and one posting file, nothing else")
+    made = container("allocator", "allocator", inner("post", "/objective.json"),
+                     [BOARD, JUDGE, (Path(argv[2]).resolve(), "/objective.json", "ro")], stdout=subprocess.PIPE)
+    lines = (made.stdout or "").strip().splitlines()
+    if made.returncode != 0 or not lines or not NAME.fullmatch(lines[-1]):
+        return made.returncode or 1
+    record = intake_record(lines[-1])
+    record.parent.mkdir(exist_ok=True)
+    with open(record, "x") as out:  # never replaces a record: one objective, one issue
+        json.dump(dict(objective=lines[-1], issue=argv[1], posted_by="intake", at=core.now()), out)
+        out.write("\n")
+    print(lines[-1])
+    return 0
+
+
+def intake_fund(argv):
+    """intake-fund ID: fund only an objective that intake-post recorded, and only in that issue's name."""
+    if len(argv) != 2:
+        sys.exit("kos: intake-fund takes one objective id, nothing else")
+    record = intake_record(argv[1])
+    try:
+        if record.is_symlink() or os.stat(record).st_uid != os.getuid():
+            raise ValueError
+        issue = json.loads(record.read_text())
+        if issue.get("objective") != argv[1] or not ISSUE.fullmatch(str(issue.get("issue"))):
+            raise ValueError
+    except (OSError, ValueError, AttributeError):
+        sys.exit("kos: %s was not posted by intake for a Jira issue; intake may fund only what it posted" % argv[1])
+    return container("allocator", "allocator", inner("fund", argv[1], "--by", "jira:" + issue["issue"]),
+                     [BOARD, JUDGE, (SKILLS, "/repo/skills", "ro")]).returncode
+
+
+def allocator_step(agent, argv):
+    mounts, args = [BOARD, JUDGE, (SKILLS, "/repo/skills", "ro")], list(argv)
+    if argv[0] == "intake-post":
+        return intake_post(argv)
+    if argv[0] == "intake-fund":
+        return intake_fund(argv)
+    if argv[0] == "skills":
+        if argv[1:] != ["lock"]:
+            sys.exit("kos: the allocator's skills step is `skills lock`")
+        mounts = [(SKILLS, "/repo/skills", "rw")]
+    elif argv[0] == "post":
+        if len(argv) not in (2, 4) or (len(argv) == 4 and argv[2] != "--check-dir"):
+            sys.exit(__doc__)
+        mounts, args = [BOARD, JUDGE, (Path(argv[1]).resolve(), "/objective.json", "ro")], ["post", "/objective.json"]
+        if len(argv) == 4:
+            mounts.append((check_dir(argv[3]), "/check-in", "ro"))
+            args += ["--check-dir", "/check-in"]
+    elif argv[0] in ("fund", "pause", "resume", "close", "approve-door"):
+        for flag in ("--signature", "--statement"):  # the files a signed act is given, mounted read-only
+            if flag in args:
+                at = args.index(flag)
+                source = Path(args[at + 1]) if at + 1 < len(args) else None
+                if source is None or source.is_symlink() or not source.is_file():
+                    sys.exit("kos: %s names no plain file" % flag)
+                mounts, args = mounts + [(source.resolve(), "/" + flag[2:], "ro")], args[:at + 1] + ["/" + flag[2:]] + args[at + 2:]
+    return container("allocator", "allocator", inner(*args), mounts).returncode
+
+
+def board_step():
+    """Rebuild the board and say so when that fails: a stale board must never pass for the current one."""
+    code = step("judge", "judge", "board").returncode
+    if code != 0:
+        print("kos: the board could not be rebuilt (exit %d); %s is stale" % (code, HOME / "out" / "board.json"),
+              file=sys.stderr)
+    return code
+
+
+def rebuild_board():
+    return container("viewer", "viewer", inner("board"),
+                     [BOARD, JUDGE_RO, (HOME / "out", "/out", "rw")], capture=True).returncode
+
+
+def export_submission(objective_id):
+    """Check out exactly the latest submitted commit into a fresh directory under inspect/. Prints its name.
+
+    The submission file is written by a worker, so nothing in it is trusted: the commit must look
+    like a commit, the worktree must be one directory under worktrees/, and git runs in a container.
+    """
+    subs = sorted((HOME / "board" / "submissions" / safe(objective_id)).glob("*.json"))
+    if not subs:
+        sys.exit("kos: nothing submitted for " + objective_id)
+    sub = json.loads(subs[-1].read_text())
+    name, sha = str(sub.get("worktree") or ""), str(sub.get("sha") or "")
+    tree = HOME / "worktrees" / name
+    if not NAME.fullmatch(name) or tree.is_symlink() or not tree.is_dir() or not SHA.fullmatch(sha):
+        sys.exit("kos: the latest submission for %s does not name a worktree and a commit" % objective_id)
+    (HOME / "inspect").mkdir(exist_ok=True)
+    export = "%s-%s" % (objective_id, uuid.uuid4().hex[:12])
+    made = container("export", "export",
+                     ["sh", "-c", 'git clone -q --no-hardlinks /src "/out/$1" && git -C "/out/$1" checkout -q --detach "$0"',
+                      sha, export], [(tree, "/src", "ro"), (HOME / "inspect", "/out", "rw")], capture=True)
+    if made.returncode != 0:
+        shutil.rmtree(HOME / "inspect" / export, ignore_errors=True)
+        sys.exit("kos: cannot check out submitted commit %s of %s" % (sha, objective_id))
+    print("kos: %s submission #%s by %s at %s" % (objective_id, sub.get("n"), sub.get("agent"), sha), file=sys.stderr)
+    print(export)
+    return 0
+
+
+def run_checks(seen):
+    """Run every step the judge planned, each in its own sandbox: no network, no ledger, no board.
+
+    Pass or fail is the sandbox container's exit status and wall time is measured here. CPU seconds
+    are whatever the runner inside the sandbox reported, and are recorded as such. What was observed
+    goes to `seen`, a directory outside every sandbox that the record step mounts read-only.
+    """
+    for plan_file in sorted((HOME / "judge" / "runs").glob("*/plan.json")):
+        run, plan, observed = plan_file.parent, json.loads(plan_file.read_text()), {}
+        (seen / run.name).mkdir()
+        for item in plan["steps"]:
+            if observed and observed["first"]["exit_code"] != 0:
+                break  # the probes only say something about a check that passes
+            with open(seen / run.name / item["log"], "w") as log:
+                started = time.monotonic()
+                done = container(
+                    "check", "check",
+                    inner("check-run", "--timeout", str(plan["timeout"]), "--", item["command"]),
+                    [(run / item["clone"], "/work", "rw"), (run / item["check"], "/check", "ro")],
+                    env=["KOS_CHECK_DIR=/check"], workdir="/work", stdout=log, stderr=subprocess.PIPE,
+                    options=["--timeout", str(int(plan["timeout"]) + 30)])
+            cpu, receipt = None, False
+            for line in (done.stderr or "").splitlines():
+                if line.startswith("kos-receipt "):
+                    receipt = True
+                    try:
+                        cpu = float(json.loads(line[12:])["cpu_s"])
+                    except (ValueError, KeyError, TypeError):
+                        cpu = None
+            observed[item["name"]] = dict(exit_code=done.returncode, wall_s=round(time.monotonic() - started, 3),
+                                          cpu_s_reported_by_sandbox=cpu,
+                                          # podman's own failure codes with no receipt: the check never ran
+                                          sandbox_did_not_start=done.returncode in (125, 126, 127) and not receipt)
+        (seen / run.name / "observed.json").write_text(json.dumps(observed, indent=1, sort_keys=True) + "\n")
+
+
+def judge_step(agent, argv):
+    verb, rest = argv[0], list(argv[1:])
+    if verb == "board":
+        return rebuild_board()
+    if verb == "doors":
+        return container("viewer", "viewer", inner("doors", *[a for a in rest if a == "--json"]),
+                         [(HOME / "board", "/board", "ro"), JUDGE_RO]).returncode
+    if verb == "skills":
+        if rest != ["verify"]:
+            sys.exit("kos: the judge's skills step is `skills verify`")
+        return container("viewer", "viewer", inner("skills", "verify"), [(SKILLS, "/repo/skills", "ro")]).returncode
+    if verb == "spend" and len(rest) == 3:  # ID AGENT EVENT; kos.py checks the event again and appends it
+        funded(rest[0])
+        return container("judge", "judge", inner("spend-record", rest[0], "--agent", safe(rest[1]), "--event", rest[2]),
+                         [JUDGE]).returncode
+    if verb == "export" and len(rest) == 1:
+        return export_submission(rest[0])
+    if verb == "unexport" and len(rest) == 1:
+        shutil.rmtree(HOME / "inspect" / safe(rest[0]), ignore_errors=True)
+        return 0
+    if verb != "judge" or len(rest) > 1:
+        sys.exit(__doc__)
+    if rest:
+        funded(rest[0])
+    # The lock is outside every directory a worker container mounts, so no worker can hold it.
+    (HOME / "locks").mkdir(mode=0o700, exist_ok=True)
+    rules = skill_mounts()  # the standing rules are loaded in every judge step too
+    seen = Path(tempfile.mkdtemp(prefix="kos-observed-"))
+    os.chmod(seen, 0o755)
+    with open(HOME / "locks" / "judge.lock", "w") as lock:  # one judge at a time
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        plan = container("judge", "judge", inner("judge", "--phase", "plan", *rest),
+                         [BOARD, JUDGE, (HOME / "worktrees", "/worktrees", "ro")] + rules)
+        run_checks(seen)
+        record = container("judge", "judge", inner("judge", "--phase", "record", *rest),
+                           [BOARD, JUDGE, (seen, "/observed", "ro")] + rules)
+    shutil.rmtree(seen, ignore_errors=True)
+    return plan.returncode or record.returncode
+
+
+def make_worktree(objective_id, agent):
+    """A fresh clone per claim: the worker's own working tree, on its own branch, closed to other users."""
+    where = safe_where(objective_id)
+    source = where["repo"] if where["repo"].startswith("https://") else str(repos_path(where["repo"], "where.repo"))
+    target = HOME / "worktrees" / worktree_name(objective_id, agent)
+    if not target.exists():
+        os.umask(0o027)
+        # The source belongs to the allocator's user and is read through group kos. git refuses a
+        # repository owned by someone else unless the system gitconfig lists it under safe.directory
+        # (kos/install/repos.sh writes that). --no-hardlinks: the worker's objects are its own files.
+        subprocess.run(["git", "clone", "-q", "--no-hardlinks", "--branch", where["ref"], "--", source, str(target)], check=True)
+        subprocess.run(["git", "-C", str(target), "checkout", "-q", "-b", "kos/%s/%s" % (objective_id, agent)], check=True)
+    print("worktree: %s" % target)
+    return 0
+
+
+def worker_step(agent, argv):
+    verb, rest = argv[0], list(argv[1:])
+    mounts, network, env, workdir, options = [BOARD, JUDGE_RO], False, [], "/tmp", []
+    if verb == "clone" and len(rest) == 1:
+        return make_worktree(rest[0], agent)
+    if verb not in ("sh", "submit", "inspect", "ask"):
+        return container("worker", agent, inner(verb, *rest), mounts).returncode
+    if not rest or (verb != "submit" and "--" not in rest):
+        sys.exit(__doc__)
+    objective_id = rest[0]
+    where = safe_where(objective_id)
+    before = rest[1:rest.index("--")] if "--" in rest else []
+    # a session gets the skills its funded record pinned and the standing rules, nothing else
+    mounts += skill_mounts(funded_pins(funded(objective_id)))
+    for limit in [a for a in before if a.startswith("--timeout=")]:
+        if not re.fullmatch(r"[1-9][0-9]{0,5}", limit[10:]):
+            sys.exit("kos: --timeout takes whole seconds, 1 to 999999")
+        options += ["--timeout", limit[10:]]  # podman stops the container itself after that long
+    if verb == "ask":
+        # Text in, text out. No working tree, no board, no ledger and none of this repository's code
+        # (code=False: kos/ holds every objective's check files, known answers included): the session
+        # can write nowhere that outlives it, and can read no check, posting or other agent's work.
+        network = bool(where.get("agent_network"))
+        options += credential(agent)
+        return container("worker", agent, rest[rest.index("--") + 1:], skill_mounts(funded_pins(funded(objective_id))),
+                         network, env, "/tmp", options=options, code=False).returncode
+    if verb in ("sh", "inspect"):
+        network = bool(where.get("agent_network"))  # granted in the posting, for a headless agent's model calls
+        if "--session" in before:  # a headless agent: its prompt on standard input, its own credential and no other
+            options += credential(agent)
+            # A headless agent may run any command it likes (the pool gives it a shell), and the judge trusts what is
+            # written on the board: reviews, submissions, doors. It reads the board and can write none of it.
+            mounts = [(source, target, "ro") if target == BOARD[1] else (source, target, mode) for source, target, mode in mounts]
+    if verb in ("sh", "submit"):
+        tree = HOME / "worktrees" / worktree_name(objective_id, agent)
+        if not tree.exists():
+            sys.exit("kos: %s holds no worktree for %s; claim it first" % (agent, objective_id))
+        mounts.append((tree, "/work", "rw"))
+        env.append("KOS_WORKTREE=" + worktree_name(objective_id, agent))
+        workdir = "/work"
+        for extra in where.get("extra_mounts", []):
+            mounts.append((repos_path(extra["source"], "where.extra_mounts source"), extra["target"], "ro"))
+        if verb == "submit":
+            return container("worker", agent, inner(verb, *rest), mounts, network, env, workdir).returncode
+        network = network or bool(where.get("network"))
+    else:
+        export = [a for a in before if a.startswith("--export=")]
+        if len(export) != 1 or not NAME.fullmatch(export[0][9:]) or not (HOME / "inspect" / export[0][9:]).is_dir():
+            sys.exit(__doc__)
+        mounts.append((HOME / "inspect" / export[0][9:], "/work", "ro"))
+        workdir = "/work"
+    return container("worker", agent, rest[rest.index("--") + 1:], mounts, network, env, workdir, options=options).returncode
+
+
+def share_board(root=None):
+    """Give group kos-board read and write on every board file and directory this user owns.
+
+    The board's default ACL grants that group rwX, but a file's ACL mask is cut down to the group
+    bits its creator asked for: one created 0644 or 0600 is read-only, or closed, to the other
+    worker users whatever the ACL or the umask says. Its owner can lift the mask, so every step
+    does that for what it made. No link is followed and nothing owned by another user is touched.
+    """
+    me = os.getuid()
+    for folder, folders, files in os.walk(str(root or BOARD[0])):
+        for name in [""] + files:
+            try:
+                fd = os.open(os.path.join(folder, name) if name else folder,
+                             os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | (0 if name else os.O_DIRECTORY))
+            except OSError:
+                continue
+            try:
+                found = os.fstat(fd)
+                want = 0o060 if stat.S_ISREG(found.st_mode) else 0o2070 if stat.S_ISDIR(found.st_mode) else 0
+                if want and found.st_uid == me and found.st_mode & want != want:
+                    os.fchmod(fd, stat.S_IMODE(found.st_mode) | want)
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+
+
+def run_step(role, agent, argv):
+    if role not in STEPS or not argv or argv[0] not in STEPS[role]:
+        sys.exit("kos: %r is not a step of role %s" % (argv[:1], role))
+    for name in ("board", "judge", "worktrees", "repos", "out"):
+        (HOME / name).mkdir(parents=True, exist_ok=True)
+    try:
+        return dict(allocator=allocator_step, judge=judge_step, worker=worker_step)[role](safe(agent), argv)
+    finally:
+        if IDENTITIES:
+            share_board()
+
+
+# ---- commands: what a person or the pool types; each is a few steps ---------------------------
+
+def main():
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ("-h", "--help"):
+        sys.exit(__doc__)
+    if argv[0] == "--step":  # `--as` is put there by the caller of the same account, or by the root-owned wrapper
+        if len(argv) < 5 or argv[2] != "--as":
+            sys.exit(__doc__)
+        return run_step(argv[1], argv[3], argv[4:])
+    for name in ("board", "judge", "worktrees", "repos", "out"):
+        (HOME / name).mkdir(parents=True, exist_ok=True)
+    command = argv[0]
+    if command in ("init", "fund", "fund-request", "act-request", "approve-door", "pause", "resume", "close", "post", "intake-post",
+                   "intake-fund", "recover") or argv == ["skills", "lock"]:
+        for flag in ("--signature", "--statement"):  # a step may start in another directory
+            if flag in argv[:-1]:
+                argv[argv.index(flag) + 1] = os.path.abspath(argv[argv.index(flag) + 1])
+        if command in ("fund-request", "act-request"):
+            return step("allocator", "allocator", *argv).returncode
+        if command == "post":  # a step may start in another directory: name the files in full
+            argv = [a if a.startswith("--") or n == 0 else os.path.abspath(a) for n, a in enumerate(argv)]
+        if command == "intake-post" and len(argv) == 3:
+            argv[2] = os.path.abspath(argv[2])
+        code = step("allocator", "allocator", *argv).returncode
+        if command == "skills":
+            return code
+    elif command in ("doors", "judge") or argv == ["skills", "verify"]:
+        code = step("judge", "judge", *argv).returncode
+        if command != "judge":
+            return code
+    elif command == "board":
+        if board_step() != 0:
+            return 1
+        print(HOME / "out" / "board.html")
+        return 0
+    elif command == "as" and len(argv) > 2:
+        agent, verb, rest = safe(argv[1]), argv[2], argv[3:]
+        if verb not in STEPS["worker"] + ("spend",) or verb == "clone":
+            sys.exit(__doc__)
+        if (verb in ("sh", "submit", "inspect", "ask", "spend") and not rest) or (
+                verb in ("sh", "inspect", "ask") and "--" not in rest):
+            sys.exit(__doc__)
+        limit = [a for a in rest[1:rest.index("--")] if a.startswith("--timeout=")] if "--" in rest else []
+        usage = None
+        if verb in ("spend", "submit") and "--usage-file" in rest[:-1]:
+            usage = read_usage(rest[0], agent, rest.pop(rest.index("--usage-file") + 1))
+            rest.remove("--usage-file")
+        session = ["--session"] if os.environ.get("KOS_SESSION") == "1" else []
+        if verb == "spend":
+            if usage is None or len(rest) != 1:
+                sys.exit(__doc__)
+            code = step("judge", "judge", "spend", rest[0], agent, usage).returncode
+        elif verb == "inspect":
+            made = step("judge", "judge", "export", rest[0], capture=True)
+            if made.returncode != 0:
+                return made.returncode
+            export = made.stdout.strip().splitlines()[-1]
+            try:
+                return step("worker", agent, "inspect", rest[0], "--export=" + export, *session, *limit,
+                            *rest[rest.index("--"):]).returncode
+            finally:
+                step("judge", "judge", "unexport", export)
+        elif verb in ("sh", "ask"):
+            return step("worker", agent, verb, rest[0], *session, *limit, *rest[rest.index("--"):]).returncode
+        else:
+            if usage is not None and step("judge", "judge", "spend", rest[0], agent, usage).returncode != 0:
+                return 1
+            code = step("worker", agent, verb, *rest).returncode
+            if verb == "claim" and code == 0:
+                code = step("worker", agent, "clone", rest[0]).returncode
+            if verb in ("ready", "show"):
+                return code
+    else:
+        sys.exit(__doc__)
+    board_step()
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

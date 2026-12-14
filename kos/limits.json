@@ -1,0 +1,7 @@
+{
+ "wipCap": 3,
+ "overrunMargin": 0.2,
+ "usdCap": 100,
+ "tokenCapUnmetered": 10000000,
+ "status": "defaults awaiting the allocator's decision"
+}
